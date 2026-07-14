@@ -16,6 +16,8 @@ import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import sharp from "sharp";
 
+sharp.cache({ files: 0 });
+
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SKILL_ROOT = join(ROOT, "compress-image");
 const SCRIPT = join(SKILL_ROOT, "scripts", "main.mjs");

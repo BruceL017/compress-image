@@ -414,6 +414,7 @@ async function run() {
   if (inputs.length === 0) throw new CliError("No supported images found");
 
   const sharp = await ensureSharp();
+  sharp.cache({ files: 0 });
   const files = [];
   const failures = [];
   for (const file of inputs) {
