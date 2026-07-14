@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import sharp from "sharp";
@@ -21,7 +22,17 @@ const SCRIPT = join(SKILL_ROOT, "scripts", "main.mjs");
 const temporaryDirectories = [];
 
 after(async () => {
-  await Promise.all(temporaryDirectories.map((path) => rm(path, { recursive: true, force: true })));
+  for (const path of temporaryDirectories) {
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      try {
+        await rm(path, { recursive: true, force: true });
+        break;
+      } catch (error) {
+        if (!["EBUSY", "EPERM", "EACCES"].includes(error.code) || attempt === 5) throw error;
+        await delay(attempt * 25);
+      }
+    }
+  }
 });
 
 async function makeTempDirectory() {
@@ -94,6 +105,24 @@ function parseReport(result) {
   return JSON.parse(result.stdout);
 }
 
+async function readMetadata(path, options) {
+  const image = sharp(path, options);
+  try {
+    return await image.metadata();
+  } finally {
+    image.destroy();
+  }
+}
+
+async function readPixels(path) {
+  const image = sharp(path);
+  try {
+    return await image.raw().toBuffer();
+  } finally {
+    image.destroy();
+  }
+}
+
 async function exists(path) {
   try {
     await access(path);
@@ -122,12 +151,12 @@ test("static PNG, JPEG, and WebP inputs produce WebP and preserve sources", asyn
     const input = join(directory, name);
     await makeImage(input, format);
     const result = await runCli([input, "--json"]);
-    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
     const report = parseReport(result);
     assert.equal(report.failures.length, 0);
     assert.equal(report.files.length, 1);
     assert.equal(await exists(input), true);
-    assert.equal((await sharp(report.files[0].output).metadata()).format, "webp");
+    assert.equal((await readMetadata(report.files[0].output)).format, "webp");
   }
 });
 
@@ -137,10 +166,10 @@ test("PNG output is lossless and rejects an explicit quality", async () => {
   await makeImage(input, "png");
 
   const result = await runCli([input, "--format", "png", "--json"]);
-  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
   const output = parseReport(result).files[0].output;
-  const originalPixels = await sharp(input).raw().toBuffer();
-  const outputPixels = await sharp(output).raw().toBuffer();
+  const originalPixels = await readPixels(input);
+  const outputPixels = await readPixels(output);
   assert.deepEqual(outputPixels, originalPixels);
 
   const rejected = await runCli([input, "--format", "png", "--quality", "80", "--json"]);
@@ -154,7 +183,7 @@ test("WebP quality accepts 1 and 100 and rejects out-of-range values", async () 
     const input = join(directory, `quality-${quality}.png`);
     await makeImage(input, "png");
     const result = await runCli([input, "--quality", String(quality), "--json"]);
-    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
   }
 
   for (const quality of [0, 101]) {
@@ -188,12 +217,12 @@ test("same-format replace atomically keeps the source path", async () => {
   await makeImage(input, "webp");
 
   const result = await runCli([input, "--format", "webp", "--quality", "30", "--replace", "--json"]);
-  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
   const report = parseReport(result);
   assert.equal(report.files[0].output, input);
   assert.equal(await exists(input), true);
   assert.equal(await exists(join(directory, "replace-compressed.webp")), false);
-  assert.equal((await sharp(input).metadata()).format, "webp");
+  assert.equal((await readMetadata(input)).format, "webp");
 });
 
 test("cross-format replace creates the new extension before deleting the source", async () => {
@@ -203,7 +232,7 @@ test("cross-format replace creates the new extension before deleting the source"
   await makeImage(input, "png");
 
   const result = await runCli([input, "--format", "webp", "--replace", "--json"]);
-  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
   assert.equal(parseReport(result).files[0].output, output);
   assert.equal(await exists(input), false);
   assert.equal(await exists(output), true);
@@ -216,7 +245,7 @@ test("custom output keeps the source and cannot be combined with replace", async
   await makeImage(input, "png");
 
   const result = await runCli([input, "--output", output, "--json"]);
-  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
   assert.equal(await exists(input), true);
   assert.equal(await exists(output), true);
 
@@ -238,7 +267,7 @@ async function makeDirectoryFixture() {
 test("directory processing is non-recursive by default and skips generated names", async () => {
   const { directory, nested } = await makeDirectoryFixture();
   const result = await runCli([directory, "--json"]);
-  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
   const report = parseReport(result);
   assert.equal(report.files.length, 1);
   assert.equal(await exists(join(directory, "root-compressed.webp")), true);
@@ -249,7 +278,7 @@ test("directory processing is non-recursive by default and skips generated names
 test("recursive directory processing includes subdirectories", async () => {
   const { directory, nested } = await makeDirectoryFixture();
   const result = await runCli([directory, "--recursive", "--json"]);
-  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.code, 0, result.stdout + result.stderr);
   const report = parseReport(result);
   assert.equal(report.files.length, 2);
   assert.equal(await exists(join(directory, "root-compressed.webp")), true);
@@ -260,7 +289,7 @@ test("animated WebP is rejected without changing the source", async () => {
   const directory = await makeTempDirectory();
   const input = join(directory, "animated.webp");
   await makeAnimatedWebp(input);
-  assert.equal((await sharp(input, { animated: true }).metadata()).pages, 2);
+  assert.equal((await readMetadata(input, { animated: true })).pages, 2);
 
   const result = await runCli([input, "--json"]);
   assert.equal(result.code, 1);
@@ -302,11 +331,11 @@ test("EXIF orientation is applied and metadata is stripped", async () => {
   const directory = await makeTempDirectory();
   const input = join(directory, "oriented.jpg");
   await makeImage(input, "jpeg", { width: 40, height: 20, orientation: 6 });
-  assert.equal((await sharp(input).metadata()).orientation, 6);
+  assert.equal((await readMetadata(input)).orientation, 6);
 
   const result = await runCli([input, "--json"]);
-  assert.equal(result.code, 0, result.stderr);
-  const outputMetadata = await sharp(parseReport(result).files[0].output).metadata();
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  const outputMetadata = await readMetadata(parseReport(result).files[0].output);
   assert.equal(outputMetadata.width, 20);
   assert.equal(outputMetadata.height, 40);
   assert.equal(outputMetadata.orientation, undefined);

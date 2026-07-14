@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   access,
   mkdir,
@@ -206,6 +207,17 @@ async function pathExists(path) {
   }
 }
 
+async function retryBusy(operation) {
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!["EBUSY", "EPERM", "EACCES"].includes(error.code) || attempt === 5) throw error;
+      await delay(attempt * 25);
+    }
+  }
+}
+
 async function collectFiles(directory, recursive) {
   const files = [];
   const entries = await readdir(directory, { withFileTypes: true });
@@ -260,10 +272,13 @@ async function processFile(sharp, inputPath, options) {
   if (!declaredFormat) throw new CliError("Supported input formats are PNG, JPEG, and WebP");
 
   let metadata;
+  const probe = sharp(input, { animated: true });
   try {
-    metadata = await sharp(input, { animated: true }).metadata();
+    metadata = await probe.metadata();
   } catch (error) {
     throw new CliError(`Unreadable or corrupt image: ${error.message}`);
+  } finally {
+    probe.destroy();
   }
   if (!SUPPORTED_FORMATS.has(metadata.format)) {
     throw new CliError(`Unsupported image content: ${metadata.format || "unknown"}`);
@@ -299,23 +314,27 @@ async function processFile(sharp, inputPath, options) {
     pipeline = options.format === "webp"
       ? pipeline.webp({ quality: options.quality })
       : pipeline.png({ compressionLevel: 9, adaptiveFiltering: true });
-    await pipeline.toFile(temporary);
+    let outputInfo;
+    try {
+      outputInfo = await pipeline.toFile(temporary);
+    } finally {
+      pipeline.destroy();
+    }
 
-    const outputMetadata = await sharp(temporary).metadata();
-    if (outputMetadata.format !== options.format || (outputMetadata.pages || 1) > 1) {
+    if (outputInfo.format !== options.format) {
       throw new CliError("Compressed output failed format verification");
     }
     const outputStats = await stat(temporary);
     if (outputStats.size === 0) throw new CliError("Compressed output is empty");
 
-    await rename(temporary, output);
+    await retryBusy(() => rename(temporary, output));
     outputFinalized = true;
 
     if (options.replace && output !== input) {
       try {
-        await unlink(input);
+        await retryBusy(() => unlink(input));
       } catch (error) {
-        await rm(output, { force: true });
+        await retryBusy(() => rm(output, { force: true }));
         outputFinalized = false;
         throw new CliError(`Could not remove source after conversion: ${error.message}`);
       }
@@ -323,7 +342,7 @@ async function processFile(sharp, inputPath, options) {
 
     return makeResult(input, output, inputStats.size, outputStats.size, options.format);
   } finally {
-    if (!outputFinalized) await rm(temporary, { force: true }).catch(() => {});
+    if (!outputFinalized) await retryBusy(() => rm(temporary, { force: true })).catch(() => {});
   }
 }
 
