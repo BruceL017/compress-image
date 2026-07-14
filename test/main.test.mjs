@@ -62,7 +62,11 @@ async function makeImage(path, format, options = {}) {
   if (format === "png") pipeline = pipeline.png();
   else if (format === "jpeg") pipeline = pipeline.jpeg({ quality: 90 });
   else pipeline = pipeline.webp({ quality: 90 });
-  await pipeline.toFile(path);
+  try {
+    await pipeline.toFile(path);
+  } finally {
+    pipeline.destroy();
+  }
 }
 
 async function makeAnimatedWebp(path) {
@@ -79,9 +83,14 @@ async function makeAnimatedWebp(path) {
       pixels[index + 3] = 255;
     }
   }
-  await sharp(pixels, {
+  const image = sharp(pixels, {
     raw: { width, height, channels: 4, pageHeight },
-  }).webp({ loop: 0, delay: [100, 100] }).toFile(path);
+  }).webp({ loop: 0, delay: [100, 100] });
+  try {
+    await image.toFile(path);
+  } finally {
+    image.destroy();
+  }
 }
 
 function runCli(args, extraEnvironment = {}) {
